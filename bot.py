@@ -97,11 +97,11 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     if not group_ids:
-        await message.reply_text("No target groups are configured.")
+        logger.warning("Broadcast skipped: GROUP_IDS is empty.")
         return
 
-    # Copy the admin's message to each configured group.
-    results: list[tuple[int, bool, str]] = []
+    # Copy the admin's message to each configured group (silently).
+    sent_count = 0
     for group_id in group_ids:
         try:
             await context.bot.copy_message(
@@ -109,25 +109,13 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
                 from_chat_id=chat.id,
                 message_id=message.message_id,
             )
-            results.append((group_id, True, "sent"))
+            sent_count += 1
         except TelegramError as exc:
             logger.warning("Failed to send announcement to %s: %s", group_id, exc)
-            results.append((group_id, False, type(exc).__name__))
-        except Exception as exc:  # pragma: no cover - defensive safety net
+        except Exception:
             logger.exception("Unexpected error while sending to %s", group_id)
-            results.append((group_id, False, type(exc).__name__))
 
-    sent_count = sum(1 for _, ok, _ in results if ok)
-    total = len(results)
-
-    report_lines = ["Delivery report", ""]
-    for group_id, ok, status_text in results:
-        icon = "✅" if ok else "❌"
-        report_lines.append(f"{icon} {group_id} — {status_text}")
-    report_lines.append("")
-    report_lines.append(f"Result: {sent_count}/{total} groups received the announcement.")
-
-    await message.reply_text("\n".join(report_lines))
+    logger.info("Broadcast complete: %s/%s groups received the announcement.", sent_count, len(group_ids))
 
 
 async def ignore_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
