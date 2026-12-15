@@ -1,17 +1,10 @@
 """
 UniPulse - Telegram announcement management bot.
 
-What this bot does (current version):
-- Loads configuration from environment variables / .env
-- Connects to Telegram using BOT_TOKEN
-- Lets authorized admins send an announcement privately to the bot
-- Copies that announcement to all configured target groups
-- Replies with a delivery report
-
-Environment variables:
-- BOT_TOKEN: Telegram bot token from BotFather
-- ADMIN_IDS: comma-separated Telegram user IDs allowed to broadcast
-- GROUP_IDS: comma-separated Telegram group/chat IDs to receive announcements
+Behavior:
+- Only configured admins can send private messages to the bot.
+- When an admin sends a message, the bot copies it to all configured groups.
+- Non-admin messages are ignored.
 """
 
 from __future__ import annotations
@@ -43,15 +36,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 def parse_id_list(raw_value: str) -> list[int]:
-    """Parse comma/semicolon-separated IDs into a list of integers.
-
-    Example:
-        "-100111,-100222,123456789" -> [-100111, -100222, 123456789]
-
-    Why this helper exists:
-    - Environment variables are plain text.
-    - Telegram chat/user IDs are integers.
-    """
+    """Parse comma/semicolon-separated IDs into a list of integers."""
     ids: list[int] = []
     for part in raw_value.replace(";", ",").split(","):
         part = part.strip()
@@ -65,14 +50,9 @@ def parse_id_list(raw_value: str) -> list[int]:
 
 
 def load_config() -> tuple[Path, str, list[int], list[int]]:
-    """Load bot configuration.
-
-    We load .env from the project folder (next to this file) so running the bot
-    works from any current working directory.
-    """
+    """Load bot configuration from environment / .env."""
     env_path = Path(__file__).resolve().parent / ".env"
-    # override=False lets real environment variables (e.g. Railway Variables)
-    # take precedence over local .env values when both exist.
+    # override=False lets Railway/host environment variables take precedence.
     load_dotenv(dotenv_path=env_path, override=False)
 
     token = (os.getenv("BOT_TOKEN") or "").strip()
@@ -87,145 +67,40 @@ def is_admin(user_id: int | None, admin_ids: list[int]) -> bool:
     return user_id is not None and user_id in admin_ids
 
 
-def format_id_list(ids: list[int]) -> str:
-    """Format IDs for display in messages/logs."""
-    return ", ".join(str(i) for i in ids) if ids else "(none)"
-
-
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Health check / onboarding command."""
+    """Simple health check. Replies only to admins."""
     message = update.effective_message
     user = update.effective_user
-    if not message:
+    if not message or not user:
         return
 
-    name = user.first_name if user and user.first_name else "there"
-    user_id = user.id if user else None
-    admin_ids: list[int] = context.bot_data["admin_ids"]
-    group_ids: list[int] = context.bot_data["group_ids"]
-
-    if is_admin(user_id, admin_ids):
-        await message.reply_text(
-            f"Hi {name}! UniPulse is online.\n\n"
-            "You are authorized as an admin.\n"
-            "Send me an announcement here (private chat) and I will copy it to all configured groups.\n\n"
-            f"Configured groups: {len(group_ids)}\n"
-            "Commands: /start, /help, /chatid, /status"
-        )
+    admin_ids: list[int] = context.bot_data.get("admin_ids", [])
+    if not is_admin(user.id, admin_ids):
         return
 
-    # Helpful setup response: shows the user's ID so they can add it to ADMIN_IDS.
-    await message.reply_text(
-        f"Hi {name}! UniPulse is online.\n\n"
-        "You are not authorized to broadcast announcements.\n"
-        f"Your Telegram ID: {user_id}\n\n"
-        "If you should be an admin, add your ID to ADMIN_IDS in the environment/.env."
-    )
-
-
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Explain how to use the bot."""
-    message = update.effective_message
-    if not message:
-        return
-
-    await message.reply_text(
-        "UniPulse help\n\n"
-        "1) Add the bot to your target groups.\n"
-        "2) In each group, send /chatid to get the group ID.\n"
-        "3) Set ADMIN_IDS and GROUP_IDS in your environment (.env locally, Railway Variables in production).\n"
-        "4) As an admin, send a private message to this bot. It will be copied to all configured groups.\n\n"
-        "Commands:\n"
-        "/start - check if bot is running\n"
-        "/help - show this help\n"
-        "/chatid - show current chat ID (useful in groups)\n"
-        "/status - show configuration status (admins only)"
-    )
-
-
-async def chatid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show the current chat ID.
-
-    This is useful during setup:
-    - DM the bot to see your personal user/chat ID
-    - Send /chatid inside a group to get the group's ID (usually starts with -100)
-    """
-    message = update.effective_message
-    chat = update.effective_chat
-    user = update.effective_user
-    if not message or not chat:
-        return
-
-    lines = [
-        "Chat info",
-        f"Chat ID: {chat.id}",
-        f"Chat type: {chat.type}",
-    ]
-    if chat.title:
-        lines.append(f"Title: {chat.title}")
-    if user:
-        lines.append(f"Your user ID: {user.id}")
-
-    await message.reply_text("\n".join(lines))
-
-
-async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show configuration status (admin-only)."""
-    message = update.effective_message
-    user = update.effective_user
-    if not message:
-        return
-
-    admin_ids: list[int] = context.bot_data["admin_ids"]
-    group_ids: list[int] = context.bot_data["group_ids"]
-    user_id = user.id if user else None
-
-    if not is_admin(user_id, admin_ids):
-        await message.reply_text("You are not authorized to view bot status.")
-        return
-
-    await message.reply_text(
-        "UniPulse status\n\n"
-        f"Authorized admins: {len(admin_ids)}\n"
-        f"Admin IDs: {format_id_list(admin_ids)}\n"
-        f"Target groups: {len(group_ids)}\n"
-        f"Group IDs: {format_id_list(group_ids)}\n\n"
-        "To broadcast: send a private message (text/photo/video/document etc.) to this bot."
-    )
+    await message.reply_text("UniPulse is online.")
 
 
 async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Broadcast a private admin message to all configured groups.
-
-    We use copy_message so the bot can forward announcements of many types
-    (text, photos, videos, documents, etc.) without manually handling each one.
-    """
+    """Broadcast a private admin message to all configured groups."""
     message = update.effective_message
     user = update.effective_user
     chat = update.effective_chat
     if not message or not chat or not user:
         return
 
-    admin_ids: list[int] = context.bot_data["admin_ids"]
-    group_ids: list[int] = context.bot_data["group_ids"]
+    admin_ids: list[int] = context.bot_data.get("admin_ids", [])
+    group_ids: list[int] = context.bot_data.get("group_ids", [])
 
-    # Safety check: only configured admins can broadcast.
+    # Only admins can use the bot. Ignore everyone else.
     if not is_admin(user.id, admin_ids):
-        await message.reply_text(
-            "You are not authorized to send announcements.\n"
-            f"Your Telegram ID: {user.id}"
-        )
         return
 
     if not group_ids:
-        await message.reply_text(
-            "No target groups are configured yet.\n\n"
-            "Add GROUP_IDS to your environment (comma-separated chat IDs), then try again.\n"
-            "Tip: add the bot to a group and send /chatid there to get the group ID."
-        )
+        await message.reply_text("No target groups are configured.")
         return
 
-    # Broadcast to each configured group and collect per-group results.
+    # Copy the admin's message to each configured group.
     results: list[tuple[int, bool, str]] = []
     for group_id in group_ids:
         try:
@@ -236,7 +111,6 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             )
             results.append((group_id, True, "sent"))
         except TelegramError as exc:
-            # Keep the error short for the admin report; full details go to logs.
             logger.warning("Failed to send announcement to %s: %s", group_id, exc)
             results.append((group_id, False, type(exc).__name__))
         except Exception as exc:  # pragma: no cover - defensive safety net
@@ -250,29 +124,19 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
     for group_id, ok, status_text in results:
         icon = "✅" if ok else "❌"
         report_lines.append(f"{icon} {group_id} — {status_text}")
-
     report_lines.append("")
     report_lines.append(f"Result: {sent_count}/{total} groups received the announcement.")
-
-    if sent_count == 0:
-        report_lines.append("Check that the bot is in each group and has permission to post messages.")
-    elif sent_count < total:
-        report_lines.append("Some groups failed. Check bot membership/permissions and the group IDs.")
 
     await message.reply_text("\n".join(report_lines))
 
 
-async def handle_non_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Ignore normal group messages.
-
-    We only act on commands in groups (like /chatid). Regular group chatter is ignored
-    so the bot doesn't spam groups.
-    """
+async def ignore_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Ignore non-command messages in groups/channels."""
     return
 
 
 async def on_startup(app: Application) -> None:
-    """Run once after the bot connects, to confirm the token/config works."""
+    """Run once after the bot connects."""
     me = await app.bot.get_me()
     admin_ids: list[int] = app.bot_data.get("admin_ids", [])
     group_ids: list[int] = app.bot_data.get("group_ids", [])
@@ -282,13 +146,9 @@ async def on_startup(app: Application) -> None:
     logger.info("Configured target groups: %d", len(group_ids))
 
     if not admin_ids:
-        logger.warning(
-            "ADMIN_IDS is empty. The bot will refuse broadcasts until you configure admin IDs."
-        )
+        logger.warning("ADMIN_IDS is empty. Bot will ignore all private messages.")
     if not group_ids:
-        logger.warning(
-            "GROUP_IDS is empty. Admin broadcasts will fail until you configure target group IDs."
-        )
+        logger.warning("GROUP_IDS is empty. Broadcasts cannot be delivered.")
 
 
 def main() -> None:
@@ -298,9 +158,7 @@ def main() -> None:
     if not token:
         raise RuntimeError(
             "BOT_TOKEN is missing. Add it to your environment or .env file.\n"
-            f"Expected .env at: {env_path}\n"
-            "Example:\n"
-            "BOT_TOKEN=your-telegram-bot-token"
+            f"Expected .env at: {env_path}"
         )
 
     app: Application = ApplicationBuilder().token(token).post_init(on_startup).build()
@@ -310,20 +168,17 @@ def main() -> None:
     app.bot_data["group_ids"] = group_ids
     app.bot_data["env_path"] = str(env_path)
 
-    # Commands
+    # Only /start is available (admin-only response).
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler("chatid", chatid))
-    app.add_handler(CommandHandler("status", status))
 
     # Private non-command messages from admins are treated as announcements to broadcast.
     app.add_handler(
         MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, handle_private_message)
     )
 
-    # Optional: silently ignore non-command messages in groups/channels.
+    # Ignore normal group/channel messages.
     app.add_handler(
-        MessageHandler((filters.ChatType.GROUPS | filters.ChatType.CHANNEL) & ~filters.COMMAND, handle_non_private_message)
+        MessageHandler((filters.ChatType.GROUPS | filters.ChatType.CHANNEL) & ~filters.COMMAND, ignore_message)
     )
 
     print("UniPulse is starting... Press Ctrl+C to stop.")
@@ -331,8 +186,7 @@ def main() -> None:
     print(f"Admins configured: {len(admin_ids)}")
     print(f"Target groups configured: {len(group_ids)}")
 
-    # Polling is simple for local development and works as a Railway worker process.
-    # Important: run only ONE instance with the same token.
+    # Run only ONE instance with the same token.
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
