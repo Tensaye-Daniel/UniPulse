@@ -249,3 +249,263 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         lines.append("⚠️ GROUP_IDS is empty. Add target group IDs to the environment config.")
 
     await message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Broadcast a private admin message to all configured groups."""
+    message = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+    if not message or not chat or not user:
+        return
+
+    admin_ids: list[int] = context.bot_data.get("admin_ids", [])
+    group_ids: list[int] = context.bot_data.get("group_ids", [])
+
+    # Only admins can use the bot. Ignore everyone else.
+    if not is_admin(user.id, admin_ids):
+        return
+
+    if not group_ids:
+        logger.warning("Broadcast skipped: GROUP_IDS is empty.")
+        await message.reply_text(
+            "⚠️ No target groups are configured.\n"
+            "Ask the owner to set GROUP_IDS in the bot configuration, then try again."
+        )
+        return
+
+    # Let the admin know work has started (useful when there are several groups).
+    progress = await message.reply_text(f"📣 Sending to {len(group_ids)} group(s)...")
+
+    # Copy the admin's message to each configured group and record message IDs.
+    sent_records: list[dict[str, int]] = []
+    result_lines: list[str] = []
+    for group_id in group_ids:
+        label = await resolve_chat_label(context.bot, group_id)
+        try:
+            sent = await context.bot.copy_message(
+                chat_id=group_id,
+                from_chat_id=chat.id,
+                message_id=message.message_id,
+            )
+            sent_records.append({"chat_id": group_id, "message_id": sent.message_id})
+            result_lines.append(format_group_result(label, True))
+        except TelegramError as exc:
+            logger.warning("Failed to send announcement to %s: %s", group_id, exc)
+            result_lines.append(format_group_result(label, False, str(exc)))
+        except Exception as exc:
+            logger.exception("Unexpected error while sending to %s", group_id)
+            result_lines.append(format_group_result(label, False, str(exc)))
+
+    # Persist mapping so we can delete broadcasts later.
+    if sent_records:
+        data_path: Path = context.bot_data["data_path"]
+        mapping: dict[str, list[dict[str, int]]] = context.bot_data.setdefault("broadcast_map", {})
+        key = make_map_key(chat.id, message.message_id)
+        mapping[key] = sent_records
+        # Keep the map from growing forever (last 500 broadcasts).
+        if len(mapping) > 500:
+            for old_key in list(mapping.keys())[:-500]:
+                mapping.pop(old_key, None)
+        save_broadcast_map(data_path, mapping)
+        context.bot_data["last_broadcast_key"] = key
+
+    success_count = len(sent_records)
+    total = len(group_ids)
+    failed = total - success_count
+
+    summary = f"📣 Broadcast finished: {success_count}/{total} delivered."
+    if failed:
+        summary += f" {failed} failed."
+    summary += "\n\n" + "\n".join(result_lines)
+    if success_count:
+        summary += (
+            "\n\nTo remove this broadcast from groups: reply to your original message with /delete."
+        )
+
+    try:
+        await progress.edit_text(summary)
+    except Exception:
+        await message.reply_text(summary)
+
+    logger.info("Broadcast complete: %s/%s groups received the announcement.", success_count, total)
+
+
+async def delete_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Delete a broadcast from all groups.
+
+    Usage (admin private chat):
+    - Reply with /delete to the original announcement message you sent to the bot -> deletes that broadcast.
+    - Send /delete (not a reply) -> deletes the most recent broadcast.
+    """
+    message = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+    if not message or not chat or not user:
+        return
+
+    admin_ids: list[int] = context.bot_data.get("admin_ids", [])
+    if not is_admin(user.id, admin_ids):
+        return
+
+    mapping: dict[str, list[dict[str, int]]] = context.bot_data.setdefault("broadcast_map", {})
+    key = None
+
+    # If admin replies to a specific message, delete that message's broadcasts.
+    reply = message.reply_to_message
+    if reply is not None:
+        key = make_map_key(chat.id, reply.message_id)
+        if key not in mapping:
+            await message.reply_text(
+                "❌ I don't have a saved broadcast record for that message.\n\n"
+                "Tips:\n"
+                "• Reply with /delete to the original message you sent me (not a forwarded copy).\n"
+                "• I can only delete broadcasts I sent and still have saved.\n"
+                "• If the bot was restarted on a temporary filesystem, older records may be gone."
+            )
+            return
+    else:
+        key = context.bot_data.get("last_broadcast_key")
+        if not key or key not in mapping:
+            await message.reply_text(
+                "❌ No recent broadcast to delete.\n\n"
+                "Tip: reply to the original announcement message with /delete to delete a specific one."
+            )
+            return
+
+    records = mapping.get(key, [])
+    progress = await message.reply_text(f"🗑 Deleting broadcast from {len(records)} group(s)...")
+
+    deleted = 0
+    result_lines: list[str] = []
+    for rec in records:
+        label = await resolve_chat_label(context.bot, rec["chat_id"])
+        try:
+            await context.bot.delete_message(chat_id=rec["chat_id"], message_id=rec["message_id"])
+            deleted += 1
+            result_lines.append(format_group_result(label, True))
+        except TelegramError as exc:
+            logger.warning("Failed to delete broadcast message in %s: %s", rec["chat_id"], exc)
+            result_lines.append(format_group_result(label, False, str(exc)))
+        except Exception as exc:
+            logger.exception("Unexpected error while deleting in %s", rec["chat_id"])
+            result_lines.append(format_group_result(label, False, str(exc)))
+
+    # Remove mapping entry after attempting deletion.
+    mapping.pop(key, None)
+    if context.bot_data.get("last_broadcast_key") == key:
+        # pick a new "last" if any remain
+        context.bot_data["last_broadcast_key"] = next(reversed(mapping), None)
+    save_broadcast_map(context.bot_data["data_path"], mapping)
+
+    failed = len(records) - deleted
+    summary = f"🗑 Delete finished: {deleted}/{len(records)} deleted."
+    if failed:
+        summary += f" {failed} failed."
+    summary += "\n\n" + "\n".join(result_lines)
+
+    try:
+        await progress.edit_text(summary)
+    except Exception:
+        await message.reply_text(summary)
+
+
+async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Helpful response for unknown commands in private admin chat."""
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user:
+        return
+
+    admin_ids: list[int] = context.bot_data.get("admin_ids", [])
+    if not is_admin(user.id, admin_ids):
+        return
+
+    await message.reply_text(
+        "I don't recognize that command.\n\n"
+        "Use /help to see what I can do."
+    )
+
+
+async def ignore_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Ignore non-command messages in groups/channels."""
+    return
+
+
+async def on_startup(app: Application) -> None:
+    """Run once after the bot connects."""
+    me = await app.bot.get_me()
+    admin_ids: list[int] = app.bot_data.get("admin_ids", [])
+    group_ids: list[int] = app.bot_data.get("group_ids", [])
+    data_path: Path = app.bot_data["data_path"]
+    app.bot_data["broadcast_map"] = load_broadcast_map(data_path)
+    # Set last key to the most recently inserted one (dict preserves insertion order).
+    app.bot_data["last_broadcast_key"] = next(reversed(app.bot_data["broadcast_map"]), None)
+
+    logger.info("Connected to Telegram as @%s", me.username)
+    logger.info("Configured admins: %d", len(admin_ids))
+    logger.info("Configured target groups: %d", len(group_ids))
+    logger.info("Broadcast map entries: %d (%s)", len(app.bot_data["broadcast_map"]), data_path)
+
+    if not admin_ids:
+        logger.warning("ADMIN_IDS is empty. Bot will ignore all private messages.")
+    if not group_ids:
+        logger.warning("GROUP_IDS is empty. Broadcasts cannot be delivered.")
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log unexpected errors without crashing the process."""
+    logger.exception("Unhandled error while processing update", exc_info=context.error)
+
+
+def main() -> None:
+    """Start the bot."""
+    env_path, token, admin_ids, group_ids, data_path = load_config()
+
+    if not token:
+        raise RuntimeError(
+            "BOT_TOKEN is missing. Add it to your environment or .env file.\n"
+            f"Expected .env at: {env_path}"
+        )
+
+    app: Application = ApplicationBuilder().token(token).post_init(on_startup).build()
+
+    # Store config in bot_data so handlers can access it.
+    app.bot_data["admin_ids"] = admin_ids
+    app.bot_data["group_ids"] = group_ids
+    app.bot_data["env_path"] = str(env_path)
+    app.bot_data["data_path"] = data_path
+    app.bot_data["broadcast_map"] = {}
+
+    # Admin-only commands in private chat.
+    app.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("help", help_command, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("status", status_command, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("id", id_command, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("delete", delete_broadcast, filters=filters.ChatType.PRIVATE))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.COMMAND, unknown_command))
+
+    # Private non-command messages from admins are treated as announcements to broadcast.
+    app.add_handler(
+        MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, handle_private_message)
+    )
+
+    # Ignore normal group/channel messages.
+    app.add_handler(
+        MessageHandler((filters.ChatType.GROUPS | filters.ChatType.CHANNEL) & ~filters.COMMAND, ignore_message)
+    )
+
+    app.add_error_handler(on_error)
+
+    print("UniPulse is starting... Press Ctrl+C to stop.")
+    print(f"Loaded config from: {env_path}")
+    print(f"Admins configured: {len(admin_ids)}")
+    print(f"Target groups configured: {len(group_ids)}")
+    print(f"Data file: {data_path}")
+
+    # Run only ONE instance with the same token.
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()

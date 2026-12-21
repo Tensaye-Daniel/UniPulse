@@ -1,146 +1,117 @@
 # UniPulse
 
-UniPulse is a Telegram announcement management bot (Python + `python-telegram-bot`).
+UniPulse is a simple Telegram bot for sending announcements to multiple groups.
 
-Current features:
-- Loads config from environment variables (`.env` locally, Railway Variables in production)
-- Connects to Telegram
-- `/start` health check (admin-only, private chat)
-- If an **authorized admin** sends a private message to the bot, UniPulse copies that message to all configured groups (silently)
-- `/delete` (admin-only, private chat) deletes a broadcast from all groups
-  - Reply with `/delete` to the original message you sent to the bot to delete that broadcast
-  - Send `/delete` with no reply to delete the most recent broadcast
+It is designed so admins can just message the bot in private chat — no formatting or special commands required for normal announcements.
 
-## Project structure
+## What it does
 
-- `bot.py` - bot entry point and handlers
-- `requirements.txt` - Python dependencies
-- `.env.example` - example environment variables
-- `Procfile` - Railway process definition (`worker`)
+- Only **authorized admins** can use the bot (configured by Telegram user ID).
+- When an admin sends a message to the bot in **private chat**, UniPulse copies it to all configured groups.
+- After sending, the bot replies with a delivery report (which groups succeeded/failed).
+- Admins can delete a broadcast from all groups using `/delete`.
 
-## How it works
+## Quick start (for admins)
 
-1. Admin sends an announcement to the bot in a **private chat**.
-2. Bot checks if the sender's Telegram user ID is in `ADMIN_IDS`.
-3. Bot copies the message to every chat ID in `GROUP_IDS` and stores a local mapping (source message -> group messages).
-4. If the admin sends `/delete` (replying to that original message, or with no reply for the latest), the bot deletes the corresponding messages from all groups.
+1. Open the bot in Telegram (private chat).
+2. Send `/start` to see the help.
+3. Send your announcement (text, photo, video, document, forward, etc.).
+4. The bot copies it to all configured groups and replies with the result.
 
-> Note: Group links alone are not enough. The bot must be a member of each target group, and you must configure the group's chat ID.
+### Commands
 
-## Local development
+- `/start` or `/help` — show instructions
+- `/status` — show bot status and the list of target groups
+- `/id` — show your Telegram user ID
+- `/delete` — delete a broadcast
 
-1. Install dependencies (use the existing venv if present):
-   ```bash
-   ./venv/bin/pip install -r requirements.txt
-   ```
-2. Create `.env` from `.env.example` and set values:
-   ```env
-   BOT_TOKEN=your-telegram-bot-token
-   ADMIN_IDS=123456789
-   GROUP_IDS=-1001111111111,-1002222222222,-1003333333333,-1004444444444,-1005555555555
-   ```
-3. Run the bot:
-   ```bash
-   ./venv/bin/python bot.py
-   ```
-4. In Telegram, open your bot and send `/start`.
+### How to delete an announcement
 
-## Getting the IDs
+- **Delete a specific broadcast:** reply to the original message you sent to the bot with `/delete`
+- **Delete the latest broadcast:** send `/delete` (not as a reply)
 
-### Your admin user ID
-- Use a Telegram ID bot (or your own method) to get your numeric user ID.
-- Put it in `ADMIN_IDS`.
+> Telegram can't detect when you manually delete a message in your chat, so deletion is done with the `/delete` command.
 
-### Group chat IDs
-For each target group:
-1. Add your bot to the group.
-2. Make sure the bot has permission to send and delete messages.
-3. Get the group's chat ID (usually starts with `-100`) using a Telegram ID helper/bot or your preferred method.
-4. Put the chat IDs into `GROUP_IDS` (comma-separated).
+## Setup (for the bot owner)
 
-You can configure multiple IDs as comma-separated values.
+### 1. Install dependencies
 
-## Railway deployment
-
-This bot uses long polling (`run_polling()`), so deploy it as a **worker/background process** (no public web port needed).
-
-### 1. Push to GitHub
-Make sure `.env` is **not** committed (already ignored by `.gitignore`).
-
-### 2. Create a Railway project
-- Railway: **New Project** -> **Deploy from GitHub Repo**
-- Select this repository
-
-### 3. Set Railway Variables
-Add these variables in the service:
-- `BOT_TOKEN` = your BotFather token
-- `ADMIN_IDS` = comma-separated admin Telegram user IDs
-- `GROUP_IDS` = comma-separated target group chat IDs
-
-Example:
-```text
-ADMIN_IDS=123456789
-GROUP_IDS=-1001111111111,-1002222222222,-1003333333333,-1004444444444,-1005555555555
-```
-
-### 4. Start command / process
-This repo includes:
-```procfile
-worker: python bot.py
-```
-
-If you configure manually, use:
 ```bash
-python bot.py
+./venv/bin/pip install -r requirements.txt
 ```
 
-### 5. Deploy and verify
-Check logs for:
+### 2. Configure environment
+
+Create a `.env` file (or set environment variables on your host):
+
+```env
+BOT_TOKEN=your-telegram-bot-token
+ADMIN_IDS=123456789,987654321
+GROUP_IDS=-1001111111111,-1002222222222,-1003333333333
+```
+
+See `.env.example` for the full template.
+
+### 3. Get the required IDs
+
+#### Admin user IDs
+- Add the person as an admin in `ADMIN_IDS` (comma-separated Telegram user IDs).
+- They can confirm their ID by sending `/id` to the bot after they have access.
+
+#### Group chat IDs
+For each target group:
+1. Add the bot to the group.
+2. Give the bot permission to **send messages** and **delete messages**.
+3. Get the group chat ID (usually starts with `-100`).
+4. Add it to `GROUP_IDS` (comma-separated).
+
+### 4. Run the bot
+
+```bash
+./venv/bin/python bot.py
+```
+
+You should see logs like:
 - `UniPulse is starting...`
 - `Connected to Telegram as @YourBot`
 - `Configured admins: ...`
 - `Configured target groups: ...`
 
-Then test:
-- DM the bot `/start` (admin-only)
-- DM an announcement to the bot (it will be copied to all configured groups)
-- Reply to that announcement in the bot chat with `/delete` to remove it from all groups
+## Deployment notes
+
+### Railway
+This bot uses long polling, so run it as a **worker/background process** (no web port needed).
+
+Set these variables in Railway:
+- `BOT_TOKEN`
+- `ADMIN_IDS`
+- `GROUP_IDS`
+
+Start command:
+```bash
+python bot.py
+```
+
+`Procfile` is included (`worker: python bot.py`).
+
+### Render
+Deploy as a **Background Worker** (not a Web Service).
+
+- Build command: `pip install -r requirements.txt`
+- Start command: `python -u bot.py`
+
+This repo also includes `render.yaml` for Blueprint setup (you still need to fill in the env vars in Render).
+
+## Troubleshooting
+
+- **Bot doesn't respond:** make sure you're an admin (your ID is in `ADMIN_IDS`) and you're messaging the bot in a private chat.
+- **"No target groups are configured":** set `GROUP_IDS`.
+- **Some groups fail to receive messages:** confirm the bot is in the group and has permission to post.
+- **`/delete` fails for some groups:** the bot needs permission to delete messages. Also, it can only delete broadcasts it still has saved.
+- **After restart, old broadcasts can't be deleted:** the mapping is stored in `broadcast_map.json` (or `DATA_FILE`). On ephemeral filesystems this may be lost after redeploy/restart.
 
 ## Important notes
 
-- Run **only one instance** of this bot per token (polling conflicts if multiple instances poll the same bot).
-- The bot must be in every target group and must have permission to post **and delete messages** (needed for `/delete`).
-- Telegram Bot API cannot detect when you manually delete a message in your private chat UI, so deletion is done via the `/delete` command.
-- Broadcast-to-group message mappings are stored locally in `broadcast_map.json` (or `DATA_FILE` if set). If the app filesystem is ephemeral, old mappings may be lost after restart.
-- If your token was exposed, revoke it in BotFather and update `BOT_TOKEN`.
-
-## Render deployment
-
-This bot uses long polling, so deploy it as a **Background Worker** (not a Web Service).
-
-### Option A: Manual setup
-1. Push this repo to GitHub (do not commit `.env`).
-2. In Render: **New +** -> **Background Worker** -> connect the repo.
-3. Settings:
-   - **Runtime**: Python
-   - **Build Command**: `pip install -r requirements.txt`
-   - **Start Command**: `python -u bot.py`
-4. Add Environment Variables:
-   - `BOT_TOKEN` = your BotFather token
-   - `ADMIN_IDS` = `1287273981,6470805136`
-   - `GROUP_IDS` = `-5209181180,-1005648962101,-5387367800,-5574503778,-5575699356`
-5. Deploy.
-
-### Option B: Blueprint (`render.yaml`)
-This repo includes `render.yaml`. You can use Render Blueprints and then fill in the secret env vars (`BOT_TOKEN`, `ADMIN_IDS`, `GROUP_IDS`) in the Render dashboard.
-
-### Verify
-Check logs for:
-- `UniPulse is starting...`
-- `Connected to Telegram as @UniPulseBot`
-- `Configured admins: 2`
-- `Configured target groups: 5`
-
-Then DM the bot as an admin and send an announcement — it should broadcast to all 5 groups and return a delivery report.
-
-**Important:** Run only one instance at a time. Multiple polling instances with the same token will conflict.
+- Run **only one instance** of this bot per token. Multiple polling instances will conflict.
+- If your bot token was exposed, revoke it in BotFather and update `BOT_TOKEN`.
+- Broadcast history is stored locally in `broadcast_map.json` by default.
