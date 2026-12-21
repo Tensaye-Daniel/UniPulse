@@ -152,15 +152,17 @@ def make_map_key(chat_id: int, message_id: int) -> str:
 
 
 async def resolve_chat_label(bot, chat_id: int) -> str:
-    """Return a human-friendly label for a chat ID."""
+    """Return a human-friendly label for a chat without exposing IDs."""
     try:
         chat = await bot.get_chat(chat_id)
-        name = chat.title or chat.full_name or chat.username or str(chat_id)
-        if chat.username and chat.title:
-            return f"{name} (@{chat.username}, {chat_id})"
-        return f"{name} ({chat_id})"
+        name = chat.title or chat.full_name or (f"@{chat.username}" if chat.username else None)
+        if name:
+            if chat.username and chat.title:
+                return f"{name} (@{chat.username})"
+            return name
+        return "Unknown group"
     except Exception:
-        return str(chat_id)
+        return "Unknown group"
 
 
 def format_group_result(label: str, ok: bool, error: str | None = None) -> str:
@@ -177,7 +179,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not message or not user:
         return
-
+        
     admin_ids: list[int] = context.bot_data.get("admin_ids", [])
     if not is_admin(user.id, admin_ids):
         return
@@ -270,12 +272,11 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
         logger.warning("Broadcast skipped: GROUP_IDS is empty.")
         await message.reply_text(
             "⚠️ No target groups are configured.\n"
-            "Ask the owner to set GROUP_IDS in the bot configuration, then try again."
         )
         return
 
     # Let the admin know work has started (useful when there are several groups).
-    progress = await message.reply_text(f"📣 Sending to {len(group_ids)} group(s)...")
+    progress = await message.reply_text(f"Sending to {len(group_ids)} group(s)...")
 
     # Copy the admin's message to each configured group and record message IDs.
     sent_records: list[dict[str, int]] = []
@@ -357,7 +358,7 @@ async def delete_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         key = make_map_key(chat.id, reply.message_id)
         if key not in mapping:
             await message.reply_text(
-                "❌ I don't have a saved broadcast record for that message.\n\n"
+                "I don't have a saved broadcast record for that message.\n\n"
                 "Tips:\n"
                 "• Reply with /delete to the original message you sent me (not a forwarded copy).\n"
                 "• I can only delete broadcasts I sent and still have saved.\n"
@@ -368,8 +369,7 @@ async def delete_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         key = context.bot_data.get("last_broadcast_key")
         if not key or key not in mapping:
             await message.reply_text(
-                "❌ No recent broadcast to delete.\n\n"
-                "Tip: reply to the original announcement message with /delete to delete a specific one."
+                "No recent broadcast to delete.\n\n"
             )
             return
 
