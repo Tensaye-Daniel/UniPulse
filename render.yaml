@@ -2,7 +2,7 @@ services:
   - type: worker
     name: unipulse-bot
     runtime: python
-    plan: starter
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python -u bot.py
     envVars:
