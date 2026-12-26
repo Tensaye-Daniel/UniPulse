@@ -39,9 +39,15 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 HELP_TEXT = """\
 <b>UniPulse - Admin Guide</b>
 
-<b>Send an announcement</b>
+<b>Send an announcement to all groups</b>
 • Send (or forward) any message to me in this private chat.
 • I will copy it to all configured groups and tell you the result.
+
+<b>Send to specific group(s)</b>
+• Use <code>/groups</code> to see group numbers.
+• <b>Reply</b> to a message with <code>/send 1</code> or <code>/send 1,3</code> to send it to selected groups.
+• Or send <code>/send 2 Your message here</code> to send a text message to group 2.
+• Use <code>/send all ...</code> (or reply with <code>/send all</code>) to send to all groups.
 
 <b>Delete an announcement</b>
 • <b>Delete a specific one:</b> reply to the original message you sent me with <code>/delete</code>
@@ -50,8 +56,10 @@ HELP_TEXT = """\
 <b>Commands</b>
 • /start - show this help
 • /help - show this help
+• /groups - list target groups with numbers
 • /status - show bot status and configured groups
 • /id - show your Telegram ID
+• /send - send to specific group(s)
 • /delete - delete a broadcast (see above)
 
 <b>Tips</b>
@@ -85,6 +93,45 @@ def parse_id_list(raw_value: str) -> list[int]:
             seen.add(value)
             unique.append(value)
     return unique
+
+
+def parse_target_groups(raw_value: str, group_ids: list[int]) -> tuple[list[int], list[str]]:
+    """Parse a selector like 'all', '1', '1,3', or a group ID into configured group IDs."""
+    raw = (raw_value or "").strip().lower()
+    if not raw:
+        return [], ["Missing target. Use /groups to see numbers, then /send 1 ... or /send all ..."]
+
+    if raw in {"all", "*"}:
+        return list(group_ids), []
+
+    tokens = [t.strip() for t in raw.replace(";", ",").replace(" ", ",").split(",") if t.strip()]
+    if not tokens:
+        return [], ["Missing target group number."]
+
+    selected: list[int] = []
+    errors: list[str] = []
+    seen: set[int] = set()
+    for token in tokens:
+        if token.lstrip("-").isdigit():
+            value = int(token)
+            if value in group_ids:
+                group_id = value
+            elif value > 0 and value <= len(group_ids):
+                group_id = group_ids[value - 1]
+            elif token.startswith("-"):
+                errors.append(f"Group ID {value} is not in GROUP_IDS. Use /groups to see valid targets.")
+                continue
+            else:
+                errors.append(f"Group {value} is not in the configured list (1-{len(group_ids)}).")
+                continue
+        else:
+            errors.append(f"Invalid group selector: {token!r}")
+            continue
+        if group_id not in seen:
+            seen.add(group_id)
+            selected.append(group_id)
+
+    return selected, errors
 
 
 def load_config() -> tuple[Path, str, list[int], list[int], Path]:
@@ -285,6 +332,28 @@ async def id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
+async def groups_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """List configured target groups with numbers for /send."""
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user:
+        return
+
+    admin_ids: list[int] = context.bot_data.get("admin_ids", [])
+    group_ids: list[int] = context.bot_data.get("group_ids", [])
+    if not is_admin(user.id, admin_ids):
+        return
+
+    if not group_ids:
+        await message.reply_text("⚠️ No target groups are configured. Set GROUP_IDS in your environment.")
+        return
+
+    lines = ["<b>Target groups</b>", "Use these numbers with <code>/send</code> (e.g. <code>/send 1</code> or <code>/send 1,3</code>).", ""]
+    for idx, group_id in enumerate(group_ids, start=1):
+        label = await resolve_chat_label(context.bot, group_id)
+        lines.append(f"{idx}. {label}")
+    await message.reply_text("\n".join(lines), parse_mode="HTML")
+
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Show configuration and health info (admin-only)."""
@@ -315,9 +384,9 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not group_ids:
         lines.append("• (none configured)")
     else:
-        for group_id in group_ids:
+        for idx, group_id in enumerate(group_ids, start=1):
             label = await resolve_chat_label(context.bot, group_id)
-            lines.append(f"• {label}")
+            lines.append(f"• {idx}. {label}")
 
     if not admin_ids:
         lines.append("")
@@ -390,6 +459,93 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
 
     logger.info("Broadcast complete: %s/%s groups received the announcement.", success_count, total)
 
+
+async def send_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Send a message to selected groups.
+
+    Usage (admin private chat):
+    - Reply to a message with /send 1 or /send 1,3 (copies that message).
+    - Or /send 2 Your text here (sends the text as a new message).
+    - /send all ... selects all configured groups.
+    """
+    message = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+    if not message or not chat or not user:
+        return
+
+    admin_ids: list[int] = context.bot_data.get("admin_ids", [])
+    group_ids: list[int] = context.bot_data.get("group_ids", [])
+    if not is_admin(user.id, admin_ids):
+        return
+
+    if not group_ids:
+        await message.reply_text("⚠️ No target groups are configured. Set GROUP_IDS in your environment.")
+        return
+
+    raw_args = (context.args or [])
+    selector = raw_args[0] if raw_args else ""
+    selected_ids, errors = parse_target_groups(selector, group_ids)
+    if errors or not selected_ids:
+        await message.reply_text(
+            "❌ " + " ".join(errors) + "\n\nUse /groups to see numbers, then /send 1,3 or /send 2 Your message."
+        )
+        return
+
+    reply = message.reply_to_message
+    text = " ".join(raw_args[1:]).strip()
+
+    if reply is not None:
+        source_chat_id = reply.chat_id
+        source_message_id = reply.message_id
+        progress = await message.reply_text(f"Sending to {len(selected_ids)} selected group(s)...")
+        sent_records, result_lines = await send_copy_to_groups(
+            context,
+            from_chat_id=source_chat_id,
+            message_id=source_message_id,
+            target_group_ids=selected_ids,
+        )
+    elif text:
+        source_chat_id = chat.id
+        source_message_id = message.message_id
+        progress = await message.reply_text(f"Sending to {len(selected_ids)} selected group(s)...")
+        sent_records, result_lines = await send_text_to_groups(
+            context,
+            text=text,
+            target_group_ids=selected_ids,
+        )
+    else:
+        await message.reply_text(
+            "Reply to a message with <code>/send 1</code> to copy it, "
+            "or write text after the group number: <code>/send 2 Your message</code>.\n"
+            "Use /groups to see group numbers.",
+            parse_mode="HTML",
+        )
+        return
+
+    record_broadcast(
+        context,
+        source_chat_id=source_chat_id,
+        source_message_id=source_message_id,
+        sent_records=sent_records,
+    )
+
+    success_count = len(sent_records)
+    total = len(selected_ids)
+    failed = total - success_count
+    summary = f"📣 Send finished: {success_count}/{total} delivered."
+    if failed:
+        summary += f" {failed} failed."
+    summary += "\n\n" + "\n".join(result_lines)
+    if success_count:
+        summary += "\n\nTo remove this from groups: reply to the original message with /delete."
+
+    try:
+        await progress.edit_text(summary)
+    except Exception:
+        await message.reply_text(summary)
+
+    logger.info("Selective send complete: %s/%s groups received the announcement.", success_count, total)
 
 
 async def delete_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -540,8 +696,10 @@ def main() -> None:
     # Admin-only commands in private chat.
     app.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("help", help_command, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("groups", groups_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("status", status_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("id", id_command, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("send", send_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("delete", delete_broadcast, filters=filters.ChatType.PRIVATE))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.COMMAND, unknown_command))
 
