@@ -8,8 +8,9 @@ It is designed so admins can just message the bot in private chat — no formatt
 
 - Only **authorized admins** can use the bot (configured by Telegram user ID).
 - When an admin sends a message to the bot in **private chat**, UniPulse copies it to all configured groups.
+- Admins can also send to **specific group(s)** with `/send` (e.g. just one group, or a chosen subset).
 - After sending, the bot replies with a delivery report (which groups succeeded/failed).
-- Admins can delete a broadcast from all groups using `/delete`.
+- Admins can delete a broadcast from the groups it was sent to using `/delete`.
 
 ## Quick start (for admins)
 
@@ -21,9 +22,21 @@ It is designed so admins can just message the bot in private chat — no formatt
 ### Commands
 
 - `/start` or `/help` — show instructions
+- `/groups` — show target groups with numbers (for `/send`)
 - `/status` — show bot status and the list of target groups
 - `/id` — show your Telegram user ID
+- `/send` — send to specific group(s)
 - `/delete` — delete a broadcast
+
+### How to send to specific groups
+
+Run `/groups` to see the numbered list of configured groups, then use `/send`:
+
+- **One group:** reply to a message with `/send 1` (copies that message to group 1), or send `/send 2 Your message here`.
+- **Multiple groups:** `/send 1,3 Your message here` or reply to a message with `/send 1,3`.
+- **All groups:** `/send all Your message here` or reply with `/send all`.
+
+You can also use group IDs directly instead of numbers (e.g. `/send -1001234567890 Hello`).
 
 ### How to delete an announcement
 
