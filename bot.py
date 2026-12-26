@@ -173,6 +173,81 @@ def format_group_result(label: str, ok: bool, error: str | None = None) -> str:
     return f"❌ {label}"
 
 
+def record_broadcast(
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    source_chat_id: int,
+    source_message_id: int,
+    sent_records: list[dict[str, int]],
+) -> None:
+    """Save a broadcast mapping for /delete and update last broadcast pointer."""
+    if not sent_records:
+        return
+    data_path: Path = context.bot_data["data_path"]
+    mapping: dict[str, list[dict[str, int]]] = context.bot_data.setdefault("broadcast_map", {})
+    key = make_map_key(source_chat_id, source_message_id)
+    mapping[key] = sent_records
+    # Keep the map from growing forever (last 500 broadcasts).
+    if len(mapping) > 500:
+        for old_key in list(mapping.keys())[:-500]:
+            mapping.pop(old_key, None)
+    save_broadcast_map(data_path, mapping)
+    context.bot_data["last_broadcast_key"] = key
+
+
+async def send_copy_to_groups(
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    from_chat_id: int,
+    message_id: int,
+    target_group_ids: list[int],
+) -> tuple[list[dict[str, int]], list[str]]:
+    """Copy a message to target groups and return (sent_records, result_lines)."""
+    sent_records: list[dict[str, int]] = []
+    result_lines: list[str] = []
+    for group_id in target_group_ids:
+        label = await resolve_chat_label(context.bot, group_id)
+        try:
+            sent = await context.bot.copy_message(
+                chat_id=group_id,
+                from_chat_id=from_chat_id,
+                message_id=message_id,
+            )
+            sent_records.append({"chat_id": group_id, "message_id": sent.message_id})
+            result_lines.append(format_group_result(label, True))
+        except TelegramError as exc:
+            logger.warning("Failed to send announcement to %s: %s", group_id, exc)
+            result_lines.append(format_group_result(label, False, str(exc)))
+        except Exception as exc:
+            logger.exception("Unexpected error while sending to %s", group_id)
+            result_lines.append(format_group_result(label, False, str(exc)))
+    return sent_records, result_lines
+
+
+async def send_text_to_groups(
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    text: str,
+    target_group_ids: list[int],
+) -> tuple[list[dict[str, int]], list[str]]:
+    """Send a text message to target groups and return (sent_records, result_lines)."""
+    sent_records: list[dict[str, int]] = []
+    result_lines: list[str] = []
+    for group_id in target_group_ids:
+        label = await resolve_chat_label(context.bot, group_id)
+        try:
+            sent = await context.bot.send_message(chat_id=group_id, text=text)
+            sent_records.append({"chat_id": group_id, "message_id": sent.message_id})
+            result_lines.append(format_group_result(label, True))
+        except TelegramError as exc:
+            logger.warning("Failed to send text announcement to %s: %s", group_id, exc)
+            result_lines.append(format_group_result(label, False, str(exc)))
+        except Exception as exc:
+            logger.exception("Unexpected error while sending text to %s", group_id)
+            result_lines.append(format_group_result(label, False, str(exc)))
+    return sent_records, result_lines
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Show a friendly help message. Replies only to admins."""
     message = update.effective_message
@@ -208,6 +283,7 @@ async def id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if chat.type != "private":
         lines.append(f"This chat ID: <code>{chat.id}</code>")
     await message.reply_text("\n".join(lines), parse_mode="HTML")
+
 
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -279,37 +355,20 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
     progress = await message.reply_text(f"Sending to {len(group_ids)} group(s)...")
 
     # Copy the admin's message to each configured group and record message IDs.
-    sent_records: list[dict[str, int]] = []
-    result_lines: list[str] = []
-    for group_id in group_ids:
-        label = await resolve_chat_label(context.bot, group_id)
-        try:
-            sent = await context.bot.copy_message(
-                chat_id=group_id,
-                from_chat_id=chat.id,
-                message_id=message.message_id,
-            )
-            sent_records.append({"chat_id": group_id, "message_id": sent.message_id})
-            result_lines.append(format_group_result(label, True))
-        except TelegramError as exc:
-            logger.warning("Failed to send announcement to %s: %s", group_id, exc)
-            result_lines.append(format_group_result(label, False, str(exc)))
-        except Exception as exc:
-            logger.exception("Unexpected error while sending to %s", group_id)
-            result_lines.append(format_group_result(label, False, str(exc)))
+    sent_records, result_lines = await send_copy_to_groups(
+        context,
+        from_chat_id=chat.id,
+        message_id=message.message_id,
+        target_group_ids=group_ids,
+    )
 
     # Persist mapping so we can delete broadcasts later.
-    if sent_records:
-        data_path: Path = context.bot_data["data_path"]
-        mapping: dict[str, list[dict[str, int]]] = context.bot_data.setdefault("broadcast_map", {})
-        key = make_map_key(chat.id, message.message_id)
-        mapping[key] = sent_records
-        # Keep the map from growing forever (last 500 broadcasts).
-        if len(mapping) > 500:
-            for old_key in list(mapping.keys())[:-500]:
-                mapping.pop(old_key, None)
-        save_broadcast_map(data_path, mapping)
-        context.bot_data["last_broadcast_key"] = key
+    record_broadcast(
+        context,
+        source_chat_id=chat.id,
+        source_message_id=message.message_id,
+        sent_records=sent_records,
+    )
 
     success_count = len(sent_records)
     total = len(group_ids)
@@ -330,6 +389,7 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
         await message.reply_text(summary)
 
     logger.info("Broadcast complete: %s/%s groups received the announcement.", success_count, total)
+
 
 
 async def delete_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
